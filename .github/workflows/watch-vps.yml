@@ -1,0 +1,29 @@
+name: VPS Stock Watcher
+
+on:
+  schedule:
+    # كل 30 دقيقة (1440 دقيقة/شهر = مجاني 100% ضمن حصة الـ 2000 دقيقة للمستودع الخاص)
+    # إذا جعلت المستودع Public يمكنك تغييرها إلى "*/10 * * * *" مجاناً بلا حدود
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      send_test_message:
+        description: "إرسال رسالة تأكيد تجريبية على Telegram الآن؟"
+        type: boolean
+        default: true
+
+jobs:
+  check-stock:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check VPS stock
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          HETZNER_TOKEN: ${{ secrets.HETZNER_TOKEN }}
+          SEND_TEST_MESSAGE: ${{ inputs.send_test_message || 'false' }}
+        run: python vps_stock_bot.py
