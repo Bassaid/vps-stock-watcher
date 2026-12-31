@@ -1,3 +1,4 @@
+import gzip
 import json
 import os
 import socket
@@ -10,10 +11,25 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 HETZNER_TOKEN = os.getenv("HETZNER_TOKEN", "").strip()
 SEND_TEST_MESSAGE = os.getenv("SEND_TEST_MESSAGE", "false").lower() == "true"
 
+# 1) باقات OVHcloud VPS الأوروبية المستهدفة (Linux فقط)
 OVH_SUBSIDIARY = os.getenv("OVH_SUBSIDIARY", "IE")  # IE أو FR
-OVH_PLANS = ["vps-2027-model3", "vps-2027-model4"]
+OVH_VPS_PLANS = [
+    ("vps-2027-model3", "VPS-3 (12GB / 2Gbps Unmetered)", "https://www.ovhcloud.com/en/vps/"),
+    ("vps-2027-model4", "VPS-4 (24GB / 3Gbps Unmetered)", "https://www.ovhcloud.com/en/vps/"),
+]
 
-# الأسماء الجديدة المحدثة في Hetzner + ألمانيا فقط (fsn1, nbg1)
+# 2) باقات OVHcloud Eco Dedicated السرية والذهبية (SSD / NVMe فقط في أوروبا — يتجاهل HDD تلقائياً)
+OVH_ECO_PLANS = [
+    ("25skb012", "KS-B (€9.99 | 32GB | SSD | 500Mbps)", "https://eco.ovhcloud.com/en/kimsufi/ks-b/"),
+    ("25skc012", "KS-C (€11.99 | 6c/12t | 32GB | SSD | 500Mbps)", "https://eco.ovhcloud.com/en/kimsufi/ks-c/"),
+    ("24sk50-v1", "KS-5 (€17.99 | 32GB | NVMe | 500Mbps)", "https://eco.ovhcloud.com/en/kimsufi/ks-5/"),
+    ("26sk50b-v1", "KS-5-B (€21.99 | 16GB | NVMe | 500Mbps)", "https://eco.ovhcloud.com/en/kimsufi/ks-5-b/"),
+    ("26sk50a-v1", "KS-5-A (€26.99 | 32GB | 2x960 NVMe | 500Mbps)", "https://eco.ovhcloud.com/en/kimsufi/ks-5-a/"),
+    ("24sys01-v1", "SYS-1 (€29.99 | 6c/12t | 32GB | NVMe | 1Gbps)", "https://eco.ovhcloud.com/en/soyoustart/sys-1/"),
+]
+EU_ECO_DCS = {"gra", "rbx", "sbg", "fra", "lon", "waw", "par", "lim", "mil", "eri"}
+
+# 3) اختياري: مراقبة Hetzner في ألمانيا فقط (fsn1, nbg1) إذا أضفت HETZNER_TOKEN
 TARGET_HETZNER_TYPES = {"cx23", "cx33", "cx43", "cax11"}
 TARGET_HETZNER_LOCS = {"fsn1", "nbg1"}
 
@@ -24,13 +40,20 @@ def _ipv4_only_getaddrinfo(*args, **kwargs):
 socket.getaddrinfo = _ipv4_only_getaddrinfo  # type: ignore[assignment]
 
 
-def http_get_json(url: str, headers: dict[str, str] | None = None) -> dict:
+def http_get_json(url: str, headers: dict[str, str] | None = None):
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "VPSStockWatcher/2.1", **(headers or {})},
+        headers={
+            "User-Agent": "VPSStockWatcher/3.0",
+            "Accept-Encoding": "gzip",
+            **(headers or {}),
+        },
     )
-    with urllib.request.urlopen(req, timeout=12) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        raw = resp.read()
+        if resp.headers.get("Content-Encoding", "").lower() == "gzip":
+            raw = gzip.decompress(raw)
+        return json.loads(raw.decode("utf-8"))
 
 
 def send_telegram(message: str) -> None:
@@ -46,13 +69,13 @@ def send_telegram(message: str) -> None:
         }
     ).encode("utf-8")
     req = urllib.request.Request(url, data=payload, method="POST")
-    with urllib.request.urlopen(req, timeout=12) as resp:
+    with urllib.request.urlopen(req, timeout=15) as resp:
         resp.read()
 
 
-def check_ovh_stock() -> list[str]:
+def check_ovh_vps_stock() -> list[str]:
     lines: list[str] = []
-    for plan_code in OVH_PLANS:
+    for plan_code, label, order_url in OVH_VPS_PLANS:
         url = (
             f"https://eu.api.ovh.com/v1/vps/order/rule/datacenter"
             f"?ovhSubsidiary={urllib.parse.quote(OVH_SUBSIDIARY)}"
@@ -61,7 +84,7 @@ def check_ovh_stock() -> list[str]:
         try:
             data = http_get_json(url)
         except Exception as exc:
-            print(f"[OVH ERR] {plan_code}: {exc}")
+            print(f"[OVH VPS ERR] {plan_code}: {exc}")
             continue
 
         dcs = []
@@ -72,7 +95,51 @@ def check_ovh_stock() -> list[str]:
                 dcs.append(f"{dc.get('datacenter')} ({region_code})")
 
         if dcs:
-            lines.append(f"• <b>OVH {plan_code}</b> → {', '.join(sorted(set(dcs)))}")
+            lines.append(
+                f"🔥 <b>OVH {label}</b>\n"
+                f"   📍 {', '.join(sorted(set(dcs)))}\n"
+                f"   🔗 {order_url}"
+            )
+    return lines
+
+
+def check_ovh_eco_stock() -> list[str]:
+    lines: list[str] = []
+    for plan_code, label, order_url in OVH_ECO_PLANS:
+        url = (
+            f"https://eu.api.ovh.com/v1/dedicated/server/datacenter/availabilities"
+            f"?planCode={urllib.parse.quote(plan_code)}"
+        )
+        try:
+            items = http_get_json(url)
+        except Exception as exc:
+            print(f"[OVH ECO ERR] {plan_code}: {exc}")
+            continue
+
+        hits: list[str] = []
+        for item in items:
+            storage = str(item.get("storage", "")).lower()
+            # تجاهل الأقراص الميكانيكية (HDD) والتركيز على SSD / NVMe فقط
+            if "ssd" not in storage and "nvme" not in storage:
+                continue
+
+            mem = str(item.get("memory", ""))
+            eu_dcs = []
+            for dc in item.get("datacenters", []):
+                dc_code = str(dc.get("datacenter", "")).lower()
+                avail = str(dc.get("availability", "")).lower()
+                if dc_code in EU_ECO_DCS and avail not in ("unavailable", "unknown", ""):
+                    eu_dcs.append(f"{dc_code.upper()}({avail})")
+
+            if eu_dcs:
+                hits.append(f"{', '.join(eu_dcs)} [{mem} | {storage}]")
+
+        if hits:
+            lines.append(
+                f"💎 <b>OVH Eco {label}</b>\n"
+                + "\n".join(f"   📍 {h}" for h in hits[:3])
+                + f"\n   🔗 {order_url}"
+            )
     return lines
 
 
@@ -104,31 +171,29 @@ def check_hetzner_stock() -> list[str]:
                 found.setdefault(name.upper(), []).append(loc.upper())
 
     return [
-        f"• <b>Hetzner {k}</b> → {', '.join(sorted(set(v)))}"
+        f"⚡ <b>Hetzner {k}</b> → {', '.join(sorted(set(v)))}\n   🔗 https://console.hetzner.cloud/"
         for k, v in sorted(found.items())
     ]
 
 
 def main() -> None:
-    alerts = check_ovh_stock() + check_hetzner_stock()
+    alerts = check_ovh_vps_stock() + check_ovh_eco_stock() + check_hetzner_stock()
 
     if alerts:
-        msg = (
-            "🚨 <b>مخزون VPS أوروبي متاح الآن!</b>\n\n"
-            + "\n".join(alerts)
-            + "\n\n🔗 OVH: https://www.ovhcloud.com/en/vps/"
-            + "\n🔗 Hetzner: https://console.hetzner.cloud/"
-        )
+        msg = "🚨 <b>صيدة سيرفر أوروبي متاح الآن!</b>\n\n" + "\n\n".join(alerts)
         send_telegram(msg)
-        print("[ALERT SENT]", alerts)
+        print("[ALERT SENT]", len(alerts))
     elif SEND_TEST_MESSAGE:
         send_telegram(
-            "✅ <b>بوت مراقبة VPS يعمل بنجاح!</b>\n"
-            "لا يوجد مخزون أوروبي لـ OVH VPS-3/VPS-4 في هذه اللحظة؛ سأراسلك فور فتحه."
+            "✅ <b>بوت صيد سيرفرات OVH (النسخة المطوّرة v3) يعمل بنجاح!</b>\n"
+            "أراقب لك الآن:\n"
+            "• OVH VPS: VPS-3, VPS-4\n"
+            "• OVH Eco (SSD/NVMe فقط): KS-B (€9.99), KS-C (€11.99), KS-5 (€17.99), KS-5-B (€21.99), KS-5-A (€26.99), SYS-1 (€29.99)\n"
+            "سأراسلك فوراً بالرابط المباشر لحظة توفر أي واحد منها في أوروبا!"
         )
         print("[TEST SENT]")
     else:
-        print(f"[{time.strftime('%H:%M:%S')}] لا يوجد توفر جديد حالياً.")
+        print(f"[{time.strftime('%H:%M:%S')}] لا يوجد توفر SSD/NVMe أوروبي حالياً.")
 
 
 if __name__ == "__main__":
